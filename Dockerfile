@@ -1,0 +1,13 @@
+FROM docker.io/library/php:8.4-cli-alpine
+
+WORKDIR /app
+COPY index.php .
+
+ARG VERSION=v1
+ARG COLOR=#1f4e79
+ENV APP_VERSION=$VERSION APP_COLOR=$COLOR
+
+USER 10001
+EXPOSE 8080
+STOPSIGNAL SIGINT
+CMD ["php", "-S", "0.0.0.0:8080", "index.php"]
