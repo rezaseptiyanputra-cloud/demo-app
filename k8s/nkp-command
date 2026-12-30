@@ -35,3 +35,12 @@ kb get cluster,nutanixcluster,kubeadmcontrolplane,machine,nutanixmachine -A
 kb get jobs,pods -A | grep -Ev 'Running|Completed'
 kb get events -A --sort-by=.lastTimestamp | tail -40
 kb logs -n capx-system deploy/capx-controller-manager --tail=50
+
+
+
+sudo timedatectl set-timezone Asia/Jakarta
+sudo systemctl enable --now chronyd
+sudo chronyc makestep
+sudo hwclock --systohc --utc
+chronyc tracking
+timedatectl
