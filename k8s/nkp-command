@@ -26,3 +26,12 @@ nkp create cluster nutanix \
   --nutanix-registry-password '<access-token-dockerhub>' \
   --timeout 60m \
   --self-managed
+
+
+  CT=$(docker ps --format '{{.Names}}' | grep control-plane | head -1); echo "$CT"
+kb() { docker exec -i "$CT" kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
+
+kb get cluster,nutanixcluster,kubeadmcontrolplane,machine,nutanixmachine -A
+kb get jobs,pods -A | grep -Ev 'Running|Completed'
+kb get events -A --sort-by=.lastTimestamp | tail -40
+kb logs -n capx-system deploy/capx-controller-manager --tail=50
