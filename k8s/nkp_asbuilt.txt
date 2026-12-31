@@ -1,0 +1,850 @@
+#!/usr/bin/env python3
+"""NKP as-built inventory. Run it with the management cluster kubeconfig.
+
+  python3 nkp_asbuilt.py                            # uses $KUBECONFIG
+  python3 nkp_asbuilt.py --kubeconfig mgmt.conf
+
+Reads NKPCluster objects (NKP 2.18+). If that API is missing it falls back to
+CAPI Cluster objects. Writes one HTML report and one JSON file.
+
+Needs only kubectl and Python 3.6+. Read-only, talks only to the management
+cluster, and never reads secrets.
+"""
+import argparse
+import datetime
+import html
+import json
+import os
+import re
+import subprocess
+import sys
+
+NKPCLUSTERS = "nkpclusters.clusters.nkp.nutanix.com"
+CAPI = "cluster.x-k8s.io"
+HOST_LABEL = "kommander.d2iq.io/host"
+NA = "N/A"
+
+APP_GROUPS = [
+    ("Monitoring", ("kube-prometheus-stack", "prometheus-adapter", "centralized-grafana", "thanos",
+                    "karma", "karma-traefik", "prometheus-thanos-traefik", "opencost",
+                    "centralized-opencost", "kubernetes-dashboard", "cilium-hubble-relay-traefik")),
+    ("Logging", ("logging-operator", "grafana-logging", "grafana-loki", "grafana-loki-v3",
+                 "fluent-bit", "project-logging", "project-grafana-logging", "project-grafana-loki",
+                 "project-grafana-loki-v3")),
+    ("Backup and storage", ("velero", "rook-ceph", "rook-ceph-cluster")),
+]
+GROUP_KEY_APP = {"Monitoring": "kube-prometheus-stack", "Logging": "logging-operator",
+                 "Backup and storage": "velero"}
+
+
+WS_API = ".workspaces.kommander.mesosphere.io"
+# (binding resource, scope, where the role applies)
+RBAC_BINDINGS = [
+    ("virtualgroupkommanderclusterrolebindings" + WS_API, "Global", "NKP UI/API"),
+    ("virtualgroupclusterrolebindings.kommander.mesosphere.io", "Global", "Kubernetes clusters"),
+    ("virtualgroupkommanderworkspacerolebindings" + WS_API, "Workspace", "NKP UI/API"),
+    ("virtualgroupworkspacerolebindings" + WS_API, "Workspace", "Kubernetes clusters"),
+    ("virtualgroupkommanderprojectrolebindings" + WS_API, "Project", "NKP UI/API"),
+    ("virtualgroupprojectrolebindings" + WS_API, "Project", "Kubernetes clusters"),
+]
+ROLE_RESOURCES = ["clusterroles.rbac.authorization.k8s.io"] + [
+    r + WS_API for r in ("kommanderworkspaceroles", "workspaceroles", "kommanderprojectroles", "projectroles")]
+
+
+# ---------------------------------------------------------------- kubectl
+
+class Kube(object):
+    def __init__(self, kubeconfig=None, context=None):
+        self.base = ["kubectl"]
+        if kubeconfig:
+            self.base += ["--kubeconfig", kubeconfig]
+        if context:
+            self.base += ["--context", context]
+        self.warnings = []
+
+    def run(self, *args):
+        p = subprocess.Popen(self.base + list(args) + ["--request-timeout=60s"],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        out, err = p.communicate()
+        return p.returncode, out, err.strip()
+
+    def items(self, resource, ns=None):
+        """Items of a resource. None means the read failed; [] means there are none."""
+        rc, out, err = self.run("get", resource, *(["-n", ns] if ns else ["-A"]) + ["-o", "json"])
+        if rc != 0:
+            self.warnings.append("%s: %s" % (resource, err.splitlines()[-1] if err else "failed"))
+            return None
+        return json.loads(out).get("items", [])
+
+    def one(self, resource, name, ns):
+        rc, out, _ = self.run("get", resource, name, "-n", ns, "-o", "json")
+        return json.loads(out) if rc == 0 else None
+
+
+def dig(obj, *path, **kw):
+    """Nested lookup that tolerates missing keys and nulls."""
+    for key in path:
+        if not isinstance(obj, dict):
+            return kw.get("default")
+        obj = obj.get(key)
+    return kw.get("default") if obj is None else obj
+
+
+def meta(o, key, default=None):
+    return dig(o, "metadata", key, default=default)
+
+
+def labels(o):
+    return meta(o, "labels", {})
+
+
+# ---------------------------------------------------------------- normalise
+
+def load_clusters(kube):
+    """Return (api, clusters) in one shape for both NKPCluster and CAPI Cluster."""
+    rc, out, err = kube.run("get", NKPCLUSTERS, "-A", "-o", "json")
+    if rc == 0 and json.loads(out).get("items"):
+        res = []
+        for o in json.loads(out)["items"]:
+            capi = dig(o, "spec", "capiCluster", default={})
+            st = dig(o, "status", "capiCluster", default={})
+            res.append(dict(
+                obj=o, name=meta(o, "name"), ns=meta(o, "namespace"),
+                nkp_version=dig(o, "spec", "version"),
+                topology=dig(capi, "topology", default={}),
+                network=dig(capi, "clusterNetwork", default={}),
+                kommander=dig(o, "spec", "kommanderCluster", "spec", default={}),
+                cp_ref=dig(st, "controlPlaneRef", "name"),
+                cert_expiry=dig(st, "certificatesExpiryDate"),
+                phase=dig(o, "status", "phase", default=NA),
+                host=labels(o).get(HOST_LABEL) == "true"))
+        return "NKPCluster", res
+    missing = "doesn't have a resource type" in err or "could not find the requested resource" in err
+    if rc != 0 and not missing:
+        sys.exit("ERROR: cannot read NKPCluster objects: %s" % err)
+
+    items = kube.items("clusters." + CAPI)
+    if items is None:
+        sys.exit("ERROR: neither NKPCluster nor CAPI Cluster objects can be read. "
+                 "Is this the management cluster kubeconfig?")
+    komm = {}
+    for k in kube.items("kommanderclusters.kommander.mesosphere.io") or []:
+        ref = dig(k, "spec", "clusterRef", "capiCluster", default={})
+        komm[(ref.get("namespace") or meta(k, "namespace"), ref.get("name") or meta(k, "name"))] = k
+    host_name = legacy_host_name(kube)
+    res = []
+    for o in items:
+        key = (meta(o, "namespace"), meta(o, "name"))
+        k = komm.get(key, {})
+        cls = dig(o, "spec", "topology", "classRef", "name") or dig(o, "spec", "topology", "class", default="")
+        m = re.search(r"v\d+\.\d+\.\d+\S*$", cls)
+        res.append(dict(
+            obj=o, name=key[1], ns=key[0],
+            nkp_version=dig(k, "spec", "platform", "version") or (m.group(0) if m else None),
+            topology=dig(o, "spec", "topology", default={}),
+            network=dig(o, "spec", "clusterNetwork", default={}),
+            kommander=dig(k, "spec", default={}),
+            cp_ref=dig(o, "spec", "controlPlaneRef", "name"),
+            cert_expiry=None, phase=dig(o, "status", "phase", default=NA),
+            host=labels(k).get(HOST_LABEL) == "true" or key[1] == host_name))
+    if res and not any(c["host"] for c in res):
+        in_default = [c for c in res if c["ns"] == "default"]
+        if len(in_default) == 1:
+            in_default[0]["host"] = True
+    return "CAPI Cluster", res
+
+
+def legacy_host_name(kube):
+    cm = kube.one("configmap", "kommander-bootstrap-configuration", "default")
+    return labels(cm or {}).get("konvoy.d2iq.io/cluster-name")
+
+
+def variables(topology):
+    return {v.get("name"): v.get("value") or {} for v in topology.get("variables") or []}
+
+
+def machine_details(md):
+    if not md:
+        return {}
+    sockets, per = md.get("vcpuSockets"), md.get("vcpusPerSocket") or 1
+    ident = lambda x: dig(x, "name") or dig(x, "uuid")
+    return dict(
+        pe_cluster=ident(md.get("cluster")), image=ident(md.get("image")) or dig(md, "imageLookup", "format"),
+        memory=md.get("memorySize"), vcpu=sockets * per if sockets else None, disk=md.get("systemDiskSize"),
+        subnets=[ident(s) for s in md.get("subnets") or []], project=ident(md.get("project")),
+        boot=md.get("bootType"), gpus=[ident(g) or g.get("type") for g in md.get("gpus") or []],
+        categories=["%s=%s" % (c.get("key"), c.get("value")) for c in md.get("additionalCategories") or []])
+
+
+def node_row(m, nodes):
+    name = dig(m, "status", "nodeRef", "name") or meta(m, "name")
+    n = nodes.get(name, {})
+    addrs = dig(m, "status", "addresses", default=[]) or dig(n, "status", "addresses", default=[])
+    info = dig(m, "status", "nodeInfo") or dig(n, "status", "nodeInfo", default={})
+    ips = []
+    for a in addrs:
+        if a.get("type") in ("InternalIP", "ExternalIP") and a.get("address") not in ips:
+            ips.append(a.get("address"))
+    return dict(name=name, ips=ips, phase=dig(m, "status", "phase", default=NA),
+                os=info.get("osImage"), kernel=info.get("kernelVersion"), runtime=info.get("containerRuntimeVersion"))
+
+
+def build_pools(c, var, machines, mds, nodes):
+    pools = []
+    base = var.get("workerConfig") or {}
+    for p in dig(c["topology"], "workers", "machineDeployments", default=[]):
+        # An override replaces the cluster-level workerConfig for that pool.
+        cfg = base
+        for ov in dig(p, "variables", "overrides", default=[]):
+            if ov.get("name") == "workerConfig":
+                cfg = ov.get("value") or {}
+        name = p.get("name")
+        mine = lambda o: (meta(o, "namespace") == c["ns"]
+                          and labels(o).get(CAPI + "/cluster-name") == c["name"]
+                          and labels(o).get("topology." + CAPI + "/deployment-name") == name)
+        ann = dig(p, "metadata", "annotations", default={})
+        pre = CAPI + "/cluster-api-autoscaler-node-group-"
+        live = [dig(d, "spec", "replicas") for d in mds if mine(d)]
+        pools.append(dict(
+            name=name, details=machine_details(dig(cfg, "nutanix", "machineDetails")),
+            min=ann.get(pre + "min-size"), max=ann.get(pre + "max-size"),
+            replicas=live[0] if live else p.get("replicas"), failure_domain=p.get("failureDomain"),
+            taints=["%s=%s:%s" % (t.get("key"), t.get("value", ""), t.get("effect"))
+                    for t in cfg.get("taints") or []],
+            node_labels=dig(p, "metadata", "labels", default={}),
+            nodes=[node_row(m, nodes) for m in machines if mine(m)]))
+    return pools
+
+
+def registry_info(cc, kommander):
+    out = []
+    mirror = cc.get("globalImageRegistryMirror") or {}
+    if mirror.get("url"):
+        out.append("%s (global mirror)" % mirror["url"])
+    for r in cc.get("imageRegistries") or []:
+        if r.get("url"):
+            out.append(r["url"])
+    prov = dig(cc, "addons", "registry", "provider")
+    if prov:
+        out.append("In-cluster registry (%s)" % prov)
+    oci = dig(kommander, "ociRegistry", "mirrorURL")
+    if oci:
+        out.append("%s (NKP OCI registry)" % oci)
+    return out
+
+
+def airgap_guess(cc):
+    """Nothing in the API states air-gapped, so report the evidence and ask."""
+    if dig(cc, "globalImageRegistryMirror", "url"):
+        return "Likely yes: global image registry mirror is configured"
+    if dig(cc, "addons", "registry", "provider"):
+        return "Unclear: in-cluster registry is used, which fits both air-gapped and connected installs"
+    return "Unclear: no registry mirror on this cluster"
+
+
+def deploy_method(o):
+    lab, ann = labels(o), meta(o, "annotations", {})
+    for k in ("kustomize.toolkit.fluxcd.io/name", "helm.toolkit.fluxcd.io/name"):
+        if lab.get(k):
+            return "GitOps (Flux: %s/%s)" % (lab.get(k.replace("/name", "/namespace"), "?"), lab[k]), True
+    if ann.get("argocd.argoproj.io/tracking-id") or lab.get("argocd.argoproj.io/instance"):
+        return "GitOps (Argo CD)", True
+    return "NKP CLI or UI (no GitOps labels found)", False
+
+
+def enabled_apps(c, appdeps, workspace_ns):
+    platform, project = [], []
+    for a in appdeps:
+        ref = dig(a, "spec", "appRef", "name", default=meta(a, "name"))
+        m = re.match(r"^(.*?)-v?(\d+\.\d+\S*)$", ref)
+        app = dict(name=m.group(1) if m else ref, version=m.group(2) if m else None)
+        ns = meta(a, "namespace")
+        on = False
+        clusters = dig(a, "status", "clusters")
+        if clusters is not None:
+            for s in clusters:
+                if s.get("name") != c["name"]:
+                    continue
+                cond = {x.get("type"): x.get("status") for x in s.get("conditions") or []}
+                on = cond.get("AppDeploymentEnabled", "True") == "True"
+        elif ns == c["ns"] and not dig(a, "spec", "clusterSelector"):
+            on = True  # older API: a workspace app without a selector targets every cluster
+        # Cluster names can repeat across workspaces, so other workspaces are ignored.
+        if on and ns == c["ns"]:
+            platform.append(app)
+        elif on and ns not in workspace_ns:
+            project.append(dict(app, project=ns))
+    key = lambda x: x["name"]
+    return sorted(platform, key=key), sorted(project, key=key)
+
+
+def group_apps(apps):
+    left = {a["name"]: a for a in apps}
+    out = []
+    for title, names in APP_GROUPS:
+        hit = [left.pop(n) for n in names if n in left]
+        if hit:
+            out.append((title, hit))
+    if left:
+        out.insert(0, ("Foundational and other", [left[k] for k in sorted(left)]))
+    return out
+
+
+def connector_lines(text):
+    """type/name pairs from the connectors: block of a Dex values file. Copies nothing else."""
+    found, inside, indent, cur = [], False, 0, {}
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        ind = len(line) - len(line.lstrip())
+        if re.match(r"^\s*connectors:\s*$", line):
+            inside, indent, cur = True, ind, {}
+            item_ind = None
+            continue
+        if not inside:
+            continue
+        is_item = line.lstrip().startswith("-")
+        if ind < indent or (ind == indent and not is_item):
+            inside = False
+            if cur:
+                found.append(cur)
+                cur = {}
+            continue
+        if is_item and (item_ind is None or ind == item_ind):
+            if cur:
+                found.append(cur)
+            item_ind, cur = ind, {}
+        elif item_ind is not None and ind != item_ind + 2:
+            continue  # deeper keys belong to the connector's own config
+        m = re.match(r"^\s*(?:-\s+)?(type|name):\s*[\"']?([^\"'#]+?)[\"']?\s*$", line)
+        if m and item_ind is not None:
+            cur[m.group(1)] = m.group(2)
+    if inside and cur:
+        found.append(cur)
+    return [c for c in found if c.get("type")]
+
+
+def identity(kube, appdeps):
+    out, readable = [], True
+    items = kube.items("connectors.dex.mesosphere.io")
+    if items is None:
+        readable = False
+    for c in items or []:
+        out.append(dict(type=dig(c, "spec", "type", default="?"),
+                        name=dig(c, "spec", "displayName", default=meta(c, "name")), source="Dex connector"))
+    for a in appdeps:
+        if meta(a, "name") != "dex":
+            continue
+        name = dig(a, "spec", "configOverrides", "name")
+        cm = kube.one("configmap", name, meta(a, "namespace")) if name else None
+        for text in dig(cm or {}, "data", default={}).values():
+            for x in connector_lines(text):
+                out.append(dict(type=x["type"], name=x.get("name", x["type"]), source="configmap " + name))
+    return out, readable
+
+
+def subject_text(x):
+    return "%s: %s" % (x.get("kind", "?"), x.get("name", "?"))
+
+
+def display_name(o):
+    return meta(o, "annotations", {}).get("kommander.mesosphere.io/display-name")
+
+
+def placement_text(spec):
+    sel = dig(spec, "placement", "clusterSelector")
+    if not sel:
+        return "all clusters"
+    parts = ["%s=%s" % kvp for kvp in sorted((sel.get("matchLabels") or {}).items())]
+    for x in sel.get("matchExpressions") or []:
+        parts.append("%s %s %s" % (x.get("key"), x.get("operator"), ",".join(x.get("values") or [])))
+    return "; ".join(parts) or "all clusters"
+
+
+def project_list(kube, ws_names):
+    out = []
+    for p in kube.items("projects" + WS_API) or []:
+        wns = meta(p, "namespace")
+        if not wns or wns not in ws_names.values():
+            wns = ws_names.get(dig(p, "spec", "workspaceRef", "name"), wns)
+        out.append(dict(name=meta(p, "name"), display=display_name(p) or meta(p, "name"), workspace_ns=wns,
+                        namespace=dig(p, "status", "namespaceRef", "name") or dig(p, "spec", "namespaceName")
+                        or meta(p, "name")))
+    return sorted(out, key=lambda p: p["display"].lower())
+
+
+def nkp_rbac(kube, projects):
+    """Groups and role bindings held by NKP. The UI and kubectl/GitOps create the same objects."""
+    vgs = kube.items("virtualgroups.kommander.mesosphere.io")
+    groups = [dict(name=meta(g, "name"), display=display_name(g) or meta(g, "name"),
+                   subjects=[subject_text(x) for x in dig(g, "spec", "subjects", default=[])]) for g in vgs or []]
+    project_ws = {p["namespace"]: p["workspace_ns"] for p in projects}
+    raw = []
+    for res, scope, applies in RBAC_BINDINGS:
+        for b in kube.items(res) or []:
+            spec, ns = b.get("spec") or {}, meta(b, "namespace")
+            # Unused role refs are present with an empty name, so take the first one that is set.
+            role = next((dig(v, "name") for k, v in sorted(spec.items()) if k.endswith("RoleRef") and dig(v, "name")),
+                        None)
+            raw.append(dict(
+                group=dig(spec, "virtualGroupRef", "name"), role=role, scope=scope, applies=applies,
+                workspace_ns={"Global": None, "Workspace": ns, "Project": project_ws.get(ns)}[scope],
+                project_ns=ns if scope == "Project" else None, namespace=ns, binding=meta(b, "name"),
+                inherited=meta(b, "annotations", {}).get(
+                    "workspace.kommander.mesosphere.io/workspace-managed") == "true",
+                clusters=placement_text(spec) if "placement" in spec else None))
+    names = {}
+    if raw:
+        for res in ROLE_RESOURCES:
+            for r in kube.items(res) or []:
+                if display_name(r):
+                    names[(meta(r, "namespace"), meta(r, "name"))] = display_name(r)
+    for b in raw:
+        b["role_display"] = names.get((b["namespace"], b["role"])) or names.get((None, b["role"]))
+    return dict(readable=vgs is not None, groups=sorted(groups, key=lambda g: g["display"].lower()),
+                bindings=raw)
+
+
+def ingress_ip(kube, c, lb_ranges):
+    """Traefik takes the first IP of the LoadBalancer range. On the management cluster, read the real one."""
+    if c["host"]:
+        svc = kube.one("service", "kommander-traefik", "kommander")
+        for i in dig(svc or {}, "status", "loadBalancer", "ingress", default=[]):
+            if i.get("ip"):
+                return i["ip"]
+    return lb_ranges[0].get("start") if lb_ranges else None
+
+
+def storage_classes(cc):
+    """StorageClasses NKP creates from the cluster's CSI settings, named <provider>-<config>."""
+    csi = dig(cc, "addons", "csi", default={})
+    default = (dig(csi, "defaultStorage", "provider"), dig(csi, "defaultStorage", "storageClassConfig"))
+    out = []
+    for prov, pv in sorted((csi.get("providers") or {}).items()):
+        for name, x in sorted((dig(pv, "storageClassConfigs", default={})).items()):
+            x = x or {}
+            out.append(dict(name="%s-%s" % (prov, name), default=(prov, name) == default,
+                            container=dig(x, "parameters", "storageContainer"),
+                            type=dig(x, "parameters", "storageType"),
+                            fs=dig(x, "parameters", "csi.storage.k8s.io/fstype"),
+                            reclaim=x.get("reclaimPolicy"), expansion=x.get("allowExpansion")))
+    return out
+
+
+def utcnow():
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
+def parse_time(s):
+    try:
+        return datetime.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError):
+        return None
+
+
+def collect(kube):
+    api, raw = load_clusters(kube)
+    if not raw:
+        sys.exit("ERROR: no clusters found. Is this the management cluster kubeconfig?")
+    machines = kube.items("machines." + CAPI) or []
+    mds = kube.items("machinedeployments." + CAPI) or []
+    nodes = {meta(n, "name"): n for n in kube.items("nodes") or []}
+    appdeps = kube.items("appdeployments.apps.kommander.d2iq.io") or []
+    ws, ws_names = {}, {}
+    for w in kube.items("workspaces.workspaces.kommander.mesosphere.io") or []:
+        ns = dig(w, "status", "namespaceRef", "name") or dig(w, "spec", "namespaceName")
+        ws_names[meta(w, "name")] = ns
+        ws[ns] = meta(w, "annotations", {}).get("kommander.mesosphere.io/display-name") or meta(w, "name")
+    lic = [dict(level=dig(x, "status", "dkpLevel"), product=dig(x, "status", "productName"),
+                valid=dig(x, "status", "valid"), end=dig(x, "status", "endDate"))
+           for x in kube.items("licenses.kommander.mesosphere.io") or []]
+    projects = project_list(kube, ws_names)
+    rbac = nkp_rbac(kube, projects)
+    idps, idp_readable = identity(kube, appdeps)
+    host = next((c["name"] for c in raw if c["host"]), None)
+
+    clusters = []
+    for c in sorted(raw, key=lambda x: (not x["host"], x["ns"], x["name"])):
+        var = variables(c["topology"])
+        cc = var.get("clusterConfig") or {}
+        img_and_ver = json.dumps(c["topology"])
+        method, method_known = deploy_method(c["obj"])
+        platform, project = enabled_apps(c, appdeps, set(ws))
+        cp_nodes = [node_row(m, nodes) for m in machines
+                    if meta(m, "namespace") == c["ns"] and labels(m).get(CAPI + "/cluster-name") == c["name"]
+                    and CAPI + "/control-plane" in labels(m)]
+        nx = cc.get("nutanix") or {}
+        volumes = dig(cc, "addons", "csi", "providers", "nutanix", "storageClassConfigs", default={})
+        k8s = dig(c["topology"], "version", default=NA)
+        clusters.append(dict(
+            name=c["name"], namespace=c["ns"], workspace=ws.get(c["ns"], c["ns"]),
+            role="management" if c["host"] else "workload", managed_by=None if c["host"] else host,
+            phase=c["phase"], nkp_version=c["nkp_version"], k8s_version=k8s,
+            provider=labels(c["obj"]).get(CAPI + "/provider", NA),
+            deployment_method=method, deployment_method_confirmed=method_known,
+            registries=registry_info(cc, c["kommander"]), airgapped=airgap_guess(cc),
+            fips="fips" in img_and_ver.lower(),
+            prism_central=dig(nx, "prismCentralEndpoint", "url"),
+            pc_insecure=bool(dig(nx, "prismCentralEndpoint", "insecure")),
+            cp_vip=dig(nx, "controlPlaneEndpoint", "host") or dig(c["obj"], "spec", "controlPlaneEndpoint", "host"),
+            cp_port=dig(nx, "controlPlaneEndpoint", "port"),
+            cp_vip_provider=dig(nx, "controlPlaneEndpoint", "virtualIP", "provider"),
+            cni=dig(cc, "addons", "cni", "provider"), kube_proxy=dig(cc, "kubeProxy", "mode"),
+            lb_provider=dig(cc, "addons", "serviceLoadBalancer", "provider"),
+            lb_ranges=["%s - %s" % (r.get("start"), r.get("end")) for r in
+                       dig(cc, "addons", "serviceLoadBalancer", "configuration", "addressRanges", default=[])],
+            pod_cidrs=dig(c["network"], "pods", "cidrBlocks", default=[]),
+            service_cidrs=dig(c["network"], "services", "cidrBlocks", default=[]),
+            storage_containers=sorted({dig(v, "parameters", "storageContainer", default=NA)
+                                       for v in volumes.values()}),
+            proxy={k: v for k, v in (cc.get("proxy") or {}).items() if k in ("http", "https")},
+            encryption_at_rest=[k for p in dig(cc, "encryptionAtRest", "providers", default=[]) for k in p],
+            ingress_ip=ingress_ip(kube, c, dig(
+                cc, "addons", "serviceLoadBalancer", "configuration", "addressRanges", default=[])),
+            ingress_host=dig(c["kommander"], "ingress", "hostname"),
+            ingress_cert=dig(c["kommander"], "ingress", "certificateSecretRef", "name"),
+            cert_expiry=c["cert_expiry"],
+            cert_renew_days=dig(cc, "controlPlane", "autoRenewCertificates", "daysBeforeExpiry"),
+            control_plane=dict(replicas=dig(c["topology"], "controlPlane", "replicas"),
+                               details=machine_details(dig(cc, "controlPlane", "nutanix", "machineDetails")),
+                               nodes=cp_nodes),
+            pools=build_pools(c, var, machines, mds, nodes),
+            platform_apps=platform, project_apps=project,
+            storage_classes=storage_classes(cc)))
+    for c in clusters:
+        ws.setdefault(c["namespace"], c["namespace"])
+    mine = lambda ns: [c["name"] for c in clusters if c["namespace"] == ns]
+    host_ns = next((c["namespace"] for c in clusters if c["role"] == "management"), None)
+    workspaces = [dict(name=ws[ns], namespace=ns, clusters=mine(ns),
+                       projects=[p for p in projects if p["workspace_ns"] == ns])
+                  for ns in sorted(ws, key=lambda n: (n != host_ns, not mine(n), ws[n].lower()))]
+    return dict(generated=utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"), source_api=api,
+                management_cluster=host, licenses=lic, identity_providers=idps,
+                identity_readable=idp_readable, workspaces=workspaces, rbac=rbac, clusters=clusters)
+
+
+# ---------------------------------------------------------------- checks
+
+def checks(d, kube):
+    """Engineer-only findings. Printed and kept in the JSON, never in the HTML."""
+    now, out = utcnow(), []
+    if not d["management_cluster"]:
+        out.append("Could not tell which cluster is the management cluster")
+    for x in d["licenses"]:
+        end = parse_time(x["end"])
+        if x["valid"] is False:
+            out.append("License is not valid")
+        if end and (end - now).days < 60:
+            out.append("License end date is %s UTC (%s)" % (
+                end.strftime("%Y-%m-%d %H:%M"), "EXPIRED" if end < now else "in %.1f days"
+                % ((end - now).total_seconds() / 86400)))
+    for c in d["clusters"]:
+        n = c["name"]
+        if c["phase"] not in ("Reconciled", "Provisioned"):
+            out.append("%s: phase is %s" % (n, c["phase"]))
+        if c["control_plane"]["replicas"] == 1:
+            out.append("%s: single control plane node, no HA" % n)
+        exp = parse_time(c["cert_expiry"])
+        if exp:
+            roll = exp - datetime.timedelta(days=c["cert_renew_days"] or 0)
+            if exp < now:
+                out.append("%s: control plane certificates EXPIRED on %s" % (n, exp.date()))
+            elif c["cert_renew_days"] and (roll - now).days < 30:
+                out.append("%s: certificate auto-renew rolls the control plane around %s" % (n, roll.date()))
+        if c["pc_insecure"]:
+            out.append("%s: Prism Central TLS verification is off" % n)
+        for p in [dict(c["control_plane"], name="control plane")] + c["pools"]:
+            if p["replicas"] is not None and len(p["nodes"]) != p["replicas"]:
+                out.append("%s/%s: %d machines found, %s expected" % (n, p["name"], len(p["nodes"]), p["replicas"]))
+            for x in p["nodes"]:
+                if x["phase"] != "Running":
+                    out.append("%s: machine %s is %s" % (n, x["name"], x["phase"]))
+    known, used = {g["name"] for g in d["rbac"]["groups"]}, {b["group"] for b in d["rbac"]["bindings"]}
+    for g in sorted(known - used):
+        out.append("RBAC: group %s has no role binding" % g)
+    for g in sorted(str(x) for x in used - known) if d["rbac"]["readable"] else []:
+        out.append("RBAC: a role binding points to missing group %s" % g)
+    for h in kube.items("helmreleases.helm.toolkit.fluxcd.io") or []:
+        for cond in dig(h, "status", "conditions", default=[]):
+            if cond.get("type") == "Ready" and cond.get("status") != "True":
+                out.append("HelmRelease %s/%s not ready: %s" % (
+                    meta(h, "namespace"), meta(h, "name"), (cond.get("message") or "")[:100]))
+    return out
+
+
+# ---------------------------------------------------------------- HTML
+
+CSS = """body{font:14px/1.45 Arial,Helvetica,sans-serif;color:#1e1e2a;max-width:1000px;margin:24px auto;padding:0 16px}
+h1{font-size:24px;margin:0 0 4px}h2{font-size:18px;margin:32px 0 8px;color:#3c2a99}h3{font-size:15px;margin:18px 0 6px}.sub{color:#555;margin:0 0 16px}
+table{border-collapse:collapse;width:100%}th,td{border:1px solid #bbb;padding:6px 8px;text-align:left;vertical-align:top}
+th{width:28%;background:#f3f1fb;font-weight:600}td table th{width:auto}td table{margin:4px 0}mark{background:#ff0}
+@media print{h2{break-before:page}h2.first{break-before:auto}h3{break-after:avoid}tr{break-inside:avoid}}"""
+
+
+def e(x):
+    return html.escape(str(x)) if x not in (None, "", []) else NA
+
+
+def confirm(text):
+    return "<mark>%s</mark>" % e(text)
+
+
+def kv(pairs):
+    return "<br>".join("<b>%s:</b> %s" % (e(k), e(", ".join(map(str, v)) if isinstance(v, list) else v))
+                       for k, v in pairs if v not in (None, "", []))
+
+
+def size(x):
+    return re.sub(r"^(\d+)([KMGT])i$", r"\1 \2iB", x) if x else NA
+
+
+def spec_html(title, d, nodes, more=()):
+    spec = "%s vCPU, %s RAM, %s disk (per node)" % (d.get("vcpu") or NA, size(d.get("memory")), size(d.get("disk")))
+    out = "<b>%s</b><br>%s" % (e(title), e(spec))
+    extra = kv(list(more) + [("GPUs", d.get("gpus")), ("Categories", d.get("categories"))])
+    if extra:
+        out += "<br>" + extra
+    for n in nodes:
+        out += "<br>%s%s" % (e(n["name"]), " (%s)" % e(", ".join(n["ips"])) if n["ips"] else "")
+    return out
+
+
+def uniq(values):
+    return sorted({v for v in values if v})
+
+
+def cluster_html(c, d):
+    mgmt = c["role"] == "management"
+    cp = c["control_plane"]
+    pools = c["pools"]
+    allnodes = cp["nodes"] + [n for p in pools for n in p["nodes"]]
+    lic = "; ".join("%s %s" % (x["product"] or "NKP", x["level"]) for x in d["licenses"] if x["level"])
+    rows = [("NKP Management Cluster Name" if mgmt else "NKP Cluster Name", "<b>%s</b>" % e(c["name"])),
+            ("Role", "NKP management cluster" if mgmt else "NKP workload cluster")]
+    if not mgmt:
+        rows.append(("NKP Management Cluster", e(c["managed_by"])))
+    idp = "<br>".join("%s (%s)" % (e(i["type"].upper()), e(i["name"])) for i in d["identity_providers"])
+    if not idp:
+        idp = confirm("No external identity provider found" if d["identity_readable"] else "Could not be read")
+    method = e(c["deployment_method"]) if c["deployment_method_confirmed"] else confirm(c["deployment_method"])
+    rows += [
+        ("NKP Workspace", "%s (namespace %s)" % (e(c["workspace"]), e(c["namespace"]))),
+        ("NKP Version", e((c["nkp_version"] or "").lstrip("v"))),
+        ("CAPI Provisioner", "CAPX" if c["provider"] == "nutanix" else e(c["provider"])),
+        ("Deployment Method", method),
+        ("License", e(lic)),
+        ("Private Registry", "<br>".join(e(r) for r in c["registries"]) or "None configured on this cluster"),
+        ("Identity Provider", idp),
+        ("Air-gapped?", confirm(c["airgapped"])),
+        ("FIPS compliant?", "Yes (FIPS image or version)" if c["fips"] else "No")]
+
+    dd = cp["details"]
+    images = [("Node OS image", dd.get("image"))]
+    if any(p["details"].get("image") != dd.get("image") for p in pools):
+        images = [("Control plane OS image", dd.get("image"))] + \
+                 [("%s OS image" % p["name"], p["details"].get("image")) for p in pools]
+    infra = [("Prism Central", c["prism_central"]),
+             ("Nutanix Cluster", uniq([dd.get("pe_cluster")] + [p["details"].get("pe_cluster") for p in pools])),
+             ("Prism Central Project", dd.get("project")), ("Control Plane Subnet", dd.get("subnets"))]
+    infra += [("Worker Subnet (%s)" % p["name"], p["details"].get("subnets")) for p in pools]
+    infra += [("Storage Container", c["storage_containers"])] + images + [
+        ("Operating System", uniq(n["os"] for n in allnodes)), ("Kernel", uniq(n["kernel"] for n in allnodes)),
+        ("Container Runtime", uniq(n["runtime"] for n in allnodes)), ("Kubernetes Version", c["k8s_version"])]
+    rows.append(("Infrastructure", kv(infra)))
+    rows.append(("Networking", kv([
+        ("CNI", c["cni"]), ("Kube-proxy", c["kube_proxy"]),
+        ("Control Plane VIP", "%s%s%s" % (c["cp_vip"], ":%s" % c["cp_port"] if c["cp_port"] else "",
+                                          " (%s)" % c["cp_vip_provider"] if c["cp_vip_provider"] else "")
+         if c["cp_vip"] else None),
+        ("Service LoadBalancer Range", c["lb_ranges"]), ("LoadBalancer Provider", c["lb_provider"]),
+        ("Pod CIDR", c["pod_cidrs"]), ("Service CIDR", c["service_cidrs"]),
+        ("Ingress (Traefik) IP", c["ingress_ip"]), ("Ingress Hostname", c["ingress_host"]), ("Ingress Certificate Secret", c["ingress_cert"]),
+        ("HTTP Proxy", c["proxy"].get("http")), ("HTTPS Proxy", c["proxy"].get("https"))])))
+    exp = parse_time(c["cert_expiry"])
+    rows.append(("Security", kv([
+        ("Encryption at rest", c["encryption_at_rest"]),
+        ("Control plane certificates expire", exp.date() if exp else None),
+        ("Certificate auto-renew", "%s days before expiry" % c["cert_renew_days"] if c["cert_renew_days"] else None)])
+        or NA))
+    rows.append(("Control Plane Nodes &amp; Spec",
+                 spec_html("%s Control Plane Node(s):" % (cp["replicas"] or len(cp["nodes"])), dd, cp["nodes"])))
+    for p in pools:
+        n = p["replicas"] if p["replicas"] is not None else len(p["nodes"])
+        more = [("Autoscaler", "min %s, max %s" % (p["min"], p["max"]) if p["min"] or p["max"] else None),
+                ("Failure domain", p["failure_domain"]), ("Taints", p["taints"]),
+                ("Labels", ["%s=%s" % kvp for kvp in sorted(p["node_labels"].items())])]
+        rows.append(("%s Worker Node Pool, Nodes &amp; Spec" % e(p["name"]),
+                     spec_html("%s Worker Node(s) (%s):" % (n, p["name"]), p["details"], p["nodes"], more)))
+    if c["storage_classes"]:
+        rows.append(("Storage Classes", "<br>".join("<b>%s</b>%s: %s" % (
+            e(x["name"]), " (default)" if x["default"] else "", e(", ".join(str(v) for v in (
+                x["type"], x["fs"], "container " + x["container"] if x["container"] else None,
+                "reclaim policy " + x["reclaim"] if x["reclaim"] else None,
+                "expandable" if x["expansion"] else None) if v))) for x in c["storage_classes"])))
+    fmt = lambda a: e(a["name"]) + (" " + e(a["version"]) if a["version"] else "")
+    apps = "<br>".join("<b>%s:</b> %s" % (e(t), ", ".join(fmt(a) for a in g)) for t, g in group_apps(c["platform_apps"]))
+    rows.append(("Enabled NKP Platform Applications", apps or NA))
+    on = {a["name"] for a in c["platform_apps"]}
+    off = [t for t, _ in APP_GROUPS if GROUP_KEY_APP[t] not in on]
+    label = {"Monitoring": "Monitoring stack (kube-prometheus-stack)", "Logging": "Logging stack (logging-operator)",
+             "Backup and storage": "Backup (velero)"}
+    rows.append(("Disabled NKP Platform Applications", "<br>".join(e(label[t]) for t in off) or
+                 "None of the monitoring, logging or backup stacks are disabled"))
+    if c["project_apps"]:
+        rows.append(("Project Applications", "<br>".join("%s (project %s)" % (fmt(a), e(a["project"]))
+                                                         for a in c["project_apps"])))
+    if not mgmt:
+        rows.append(("Key client applications", confirm("TBD")))
+    return "<table>%s</table>" % "".join("<tr><th>%s</th><td>%s</td></tr>" % r for r in rows)
+
+
+def rows_html(head, rows):
+    return "<table><tr>%s</tr>%s</table>" % (
+        "".join("<th>%s</th>" % h for h in head),
+        "".join("<tr>%s</tr>" % "".join("<td>%s</td>" % x for x in r) for r in rows))
+
+
+def bindings_html(d, bindings, cluster_scope, first=None):
+    """Role binding table. first = (heading, function) adds a leading column."""
+    disp = {g["name"]: g["display"] for g in d["rbac"]["groups"]}
+    who = {g["name"]: g["subjects"] for g in d["rbac"]["groups"]}
+
+    def row(b):
+        group = "<b>%s</b>" % e(disp.get(b["group"], b["group"]))
+        if who.get(b["group"]):
+            group += "<br>" + "<br>".join(e(x) for x in who[b["group"]])
+        role = e(b["role"])
+        if b["role_display"] and b["role_display"] != b["role"]:
+            role = "%s<br>(%s)" % (e(b["role_display"]), role)
+        applies = e(b["applies"])
+        if b["applies"].startswith("Kube"):
+            applies += " (%s)" % e(cluster_scope if b["clusters"] in (None, "all clusters") else b["clusters"])
+        return ((first[1](b),) if first else ()) + (group, role, applies)
+    key = lambda b: (first[1](b) if first else "", str(disp.get(b["group"], b["group"])).lower(), b["applies"])
+    return rows_html(((first[0],) if first else ()) + ("NKP group", "Role", "Applies to"),
+                     [row(b) for b in sorted(bindings, key=key)])
+
+
+def global_html(d):
+    r = d["rbac"]
+    out = ["<h2>Global Access Control</h2>"]
+    if not r["readable"]:
+        return out[0] + "<p>%s</p>" % confirm("NKP groups could not be read")
+    glob = [b for b in r["bindings"] if b["scope"] == "Global"]
+    out.append("<p>These roles apply across every workspace.</p>" + bindings_html(d, glob, "all clusters")
+               if glob else "<p>No global role bindings are configured.</p>")
+    used = {b["group"] for b in r["bindings"]}
+    idle = [g for g in r["groups"] if g["name"] not in used]
+    if idle:
+        out.append("<h3>Groups with no role assigned</h3>" + rows_html(
+            ("NKP group", "Mapped users and groups"),
+            [("<b>%s</b>" % e(g["display"]), "<br>".join(e(x) for x in g["subjects"]) or NA) for g in idle]))
+    lost = [b for b in r["bindings"] if b["scope"] == "Project" and not b["workspace_ns"] and not b["inherited"]]
+    if lost:
+        out.append("<h3>Project roles (workspace not identified)</h3>" + bindings_html(
+            d, lost, "project namespace", ("Project", lambda b: e(b["project_ns"]))))
+    return "".join(out)
+
+
+def workspace_html(d, w):
+    ns = w["namespace"]
+    out = ["<h2 class='ws'>Workspace: %s</h2><p class='sub'>Namespace %s. %d cluster(s), %d project(s).</p>" % (
+        e(w["name"]), e(ns), len(w["clusters"]), len(w["projects"]))]
+    for c in d["clusters"]:
+        if c["namespace"] == ns:
+            out.append("<h3>%s Cluster: %s</h3>" % (c["role"].capitalize(), e(c["name"])))
+            out.append(cluster_html(c, d))
+    if w["projects"]:
+        out.append("<h3>Projects</h3>" + rows_html(("Project", "Namespace"), [
+            (e(p["display"]), e(p["namespace"])) for p in w["projects"]]))
+    here = [b for b in d["rbac"]["bindings"] if b["workspace_ns"] == ns and not b["inherited"]]
+    level = [b for b in here if b["scope"] == "Workspace"]
+    if level:
+        out.append("<h3>Access Control: workspace level</h3><p>%s</p>" % (
+            "NKP also applies the NKP UI/API roles below to every project in this workspace."
+            if any(b["applies"] == "NKP UI/API" for b in level) and w["projects"] else
+            "These roles apply to this workspace only."))
+        out.append(bindings_html(d, level, "all clusters in this workspace"))
+    proj = [b for b in here if b["scope"] == "Project"]
+    if proj:
+        names = {p["namespace"]: p["display"] for p in w["projects"]}
+        out.append("<h3>Access Control: project level</h3>" + bindings_html(
+            d, proj, "project namespace", ("Project", lambda b: e(names.get(b["project_ns"], b["project_ns"])))))
+    if not here:
+        out.append("<h3>Access Control</h3><p>No workspace or project roles are configured. "
+                   "Only global roles apply.</p>")
+    return "".join(out)
+
+
+def render(d):
+    body = ["<h1>NKP As-built Inventory</h1><p class='sub'>Management cluster %s. Generated %s from %s objects. "
+            "<mark>Highlighted</mark> values need confirming.</p>"
+            % (e(d["management_cluster"]), e(d["generated"]), e(d["source_api"]))]
+    rows = []
+    for w in d["workspaces"]:
+        first = True
+        for c in [c for c in d["clusters"] if c["namespace"] == w["namespace"]] or [None]:
+            cells = ["None", "", "", "", "", ""] if c is None else [e(v) for v in (
+                c["name"], c["role"], c["nkp_version"], c["k8s_version"], c["cp_vip"],
+                "%d CP + %d workers" % (len(c["control_plane"]["nodes"]), sum(len(p["nodes"]) for p in c["pools"])))]
+            rows.append(["<b>%s</b>" % e(w["name"]) if first else ""] + cells)
+            first = False
+    body.append("<h2 class='first'>Clusters by Workspace</h2>" + rows_html(
+        ("Workspace", "Cluster", "Role", "NKP", "Kubernetes", "CP VIP", "Nodes"), rows))
+    has_roles = {b["workspace_ns"] for b in d["rbac"]["bindings"]}
+    for w in d["workspaces"]:
+        # Workspaces with nothing in them are only listed in the overview table.
+        if w["clusters"] or w["projects"] or w["namespace"] in has_roles:
+            body.append(workspace_html(d, w))
+    body.append(global_html(d))
+    return ("<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><title>NKP As-built Inventory</title>"
+            "<style>%s</style></head><body>%s</body></html>" % (CSS, "".join(body)))
+
+
+# ---------------------------------------------------------------- main
+
+def main():
+    ap = argparse.ArgumentParser(description="NKP as-built inventory, run against the management cluster")
+    ap.add_argument("--kubeconfig", help="management cluster kubeconfig (default: $KUBECONFIG)")
+    ap.add_argument("--context", help="kubeconfig context")
+    ap.add_argument("-o", "--output", help="output name without extension (default: nkp-asbuilt-<cluster>)")
+    a = ap.parse_args()
+
+    if a.kubeconfig and not os.path.isfile(a.kubeconfig):
+        sys.exit("ERROR: kubeconfig not found: %s" % a.kubeconfig)
+    kube = Kube(os.path.abspath(a.kubeconfig) if a.kubeconfig else None, a.context)
+    try:
+        rc, _, err = kube.run("get", "--raw", "/version")
+    except OSError:
+        sys.exit("ERROR: kubectl not found in PATH")
+    if rc != 0:
+        sys.exit("ERROR: cannot reach the cluster (KUBECONFIG=%s)\n%s"
+                 % (a.kubeconfig or os.environ.get("KUBECONFIG") or "not set", err))
+
+    d = collect(kube)
+    d["checks"] = checks(d, kube)
+    d["warnings"] = kube.warnings
+    out = a.output or "nkp-asbuilt-%s" % (d["management_cluster"] or "unknown")
+    for ext, text in ((".html", render(d)), (".json", json.dumps(d, indent=2, default=str))):
+        with open(out + ext, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    print("Source: %s objects, management cluster: %s" % (d["source_api"], d["management_cluster"]))
+    for c in d["clusters"]:
+        print("  %-28s %-24s %-11s NKP %-9s K8s %-9s %d CP + %d workers, %d apps" % (
+            c["workspace"], c["name"], c["role"], c["nkp_version"], c["k8s_version"], len(c["control_plane"]["nodes"]),
+            sum(len(p["nodes"]) for p in c["pools"]), len(c["platform_apps"])))
+    own = [b for b in d["rbac"]["bindings"] if not b["inherited"]]
+    print("  RBAC: %d groups; role bindings: %s" % (
+        len(d["rbac"]["groups"]),
+        ", ".join("%d %s" % (sum(b["scope"] == x for b in own), x.lower()) for x in ("Global", "Workspace", "Project"))))
+    for title, lines in (("Checks (not in the HTML)", d["checks"]), ("Could not read", d["warnings"])):
+        if lines:
+            print("\n%s:" % title)
+            for x in lines:
+                print("  - " + x)
+    print("\nWrote %s.html and %s.json" % (out, out))
+
+
+if __name__ == "__main__":
+    main()
